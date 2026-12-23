@@ -1,0 +1,22 @@
+name: Daily CS2 Prices Update (00:00 MSK)
+
+on:
+  schedule:
+    # 21:00 UTC = ровно 00:00 по Москве (МСК, UTC+3) каждый день
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+
+jobs:
+  update-prices:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run price parser and push to Firebase
+        run: python update_prices.py
