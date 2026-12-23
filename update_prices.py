@@ -1,11 +1,21 @@
+import gzip
 import json
 import re
 import urllib.request
 from datetime import datetime, timezone, timedelta
 
-FIREBASE_URL = "https://firebasedatabase.app"
-MARKET_PRICES_URL = "https://csgo.com"
-USD_RUB_RATE = 95.0
+FIREBASE_URL = "https://bobr-opener-default-rtdb.europe-west1.firebasedatabase.app"
+PRICES_URL = "https://market.csgo.com/api/v2/prices/class_instance/RUB.json"
+CURRENCIES_URL = "https://csgo.com"
+
+WEAR_MAP_RU = {
+    "Прямо с завода": 0,
+    "Немного поношенное": 1,
+    "После полевых испытаний": 2,
+    "Поношенное": 3,
+    "Закалённое в боях": 4,
+    "Закаленное в боях": 4,
+}
 
 WEAR_MAP_EN = {
     "Factory New": 0,
@@ -15,55 +25,21 @@ WEAR_MAP_EN = {
     "Battle-Scarred": 4,
 }
 
-WEAR_MAP_RU = {
-    "Прямо с завода": 0,
-    "Немного поношенное": 1,
-    "После полевых испытаний": 2,
-    "Поношенное": 3,
-    "Закалённое в боях": 4,
-}
-
-WEAPON_RU_TO_EN = {
-    "Штык-нож": "Bayonet",
-    "Штык-нож M9": "M9 Bayonet",
-    "Керамбит": "Karambit",
-    "Нож-бабочка": "Butterfly Knife",
-    "Складной нож": "Flip Knife",
-    "Нож с лезвием-крюком": "Gut Knife",
-    "Охотничий нож": "Huntsman Knife",
-    "Фальшион": "Falchion Knife",
-    "Нож Боуи": "Bowie Knife",
-    "Тычковые ножи": "Shadow Daggers",
-    "Медвежий нож": "Ursus Knife",
-    "Наваха": "Navaja Knife",
-    "Стилет": "Stiletto Knife",
-    "Коготь": "Talon Knife",
-    "Классический нож": "Classic Knife",
-    "Паракорд-нож": "Paracord Knife",
-    "Нож выживания": "Survival Knife",
-    "Нож «Бродяга»": "Nomad Knife",
-    "Скелетный нож": "Skeleton Knife",
-    "Кукри": "Kukri Knife",
-    "Перчатки «Бладхаунд»": "Bloodhound Gloves",
-    "Водительские перчатки": "Driver Gloves",
-    "Обмотки рук": "Hand Wraps",
-    "Мотоциклетные перчатки": "Moto Gloves",
-    "Перчатки спецназа": "Specialist Gloves",
-    "Спортивные перчатки": "Sport Gloves",
-    "Перчатки «Гидра»": "Hydra Gloves",
-    "Перчатки «Сломанный клык»": "Broken Fang Gloves",
-    "Автомат «Галиль»": "Galil AR",
-    "ПП-19 «Бизон»": "PP-Bizon",
-    "Негев": "Negev",
-    "Обрез": "Sawed-Off",
-    "Револьвер R8": "R8 Revolver",
-}
-
 
 def fetch_json(url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": "BL2-PriceUpdater/1.0"})
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BL2-PriceUpdater/1.0",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
 
 
 def put_firebase(node: str, payload):
@@ -74,16 +50,35 @@ def put_firebase(node: str, payload):
         headers={"Content-Type": "application/json"},
         method="PUT",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:
         return resp.status
 
 
-def normalize_key(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
+def normalize_ru(text: str) -> str:
+    t = text.strip().lower()
+    t = t.replace("ё", "е").replace("«", '"').replace("»", '"')
+    t = re.sub(r"\s+", " ", t)
+    return t
+
+
+def get_usd_rub_rate() -> float:
+    try:
+        arr = fetch_json(CURRENCIES_URL)
+        for row in arr:
+            if row.get("from") == "USD" and row.get("to") == "RUB":
+                val = float(row.get("rate", 0))
+                if val > 20:
+                    return val
+    except Exception:
+        pass
+    return 85.0
 
 
 def main():
-    print("Загрузка OpenerCatalog.json...")
+    usd_rub = get_usd_rub_rate()
+    print(f"Курс USD -> RUB: {usd_rub:.2f}")
+
+    # 1. Загружаем локальный OpenerCatalog.json и строим словарь по русскому названию
     with open("OpenerCatalog.json", "r", encoding="utf-8") as f:
         catalog = json.load(f)
 
@@ -97,55 +92,72 @@ def main():
                 if it and it.get("id"):
                     items_by_id[it["id"]] = it
 
-    print(f"Предметов в каталоге: {len(items_by_id)}")
-
-    lookup = {}
+    ru_lookup = {}
     for item_id, it in items_by_id.items():
         slot_ru = it.get("slotName", "")
         skin_ru = it.get("name", "")
         kind = it.get("kind", 0)
-        slot_en = WEAPON_RU_TO_EN.get(slot_ru, slot_ru)
         prefix = "★ " if kind in (1, 2) else ""
 
         if skin_ru == "Без названия" and kind == 1:
-            key = normalize_key(f"★ {slot_en}")
-            lookup[key] = item_id
+            ru_lookup[normalize_ru(f"★ {slot_ru}")] = item_id
         else:
-            key = normalize_key(f"{prefix}{slot_en} | {skin_ru}")
-            lookup[key] = item_id
+            ru_lookup[normalize_ru(f"{prefix}{slot_ru} | {skin_ru}")] = item_id
 
-    print("Загрузка актуальных цен CS2 в рублях...")
-    market_data = fetch_json(MARKET_PRICES_URL)
-    raw_items = market_data.get("items", [])
-    print(f"Получено позиций с рынка: {len(raw_items)}")
+    print(f"Предметов в каталоге BL2: {len(items_by_id)}")
+
+    # 2. Загружаем прайс class_instance/RUB.json
+    print("Загрузка прайс-листа Market.CSGO (class_instance/RUB)...")
+    data = fetch_json(PRICES_URL)
+    raw_items = data.get("items", {})
+    if isinstance(raw_items, list):
+        iterable = raw_items
+    else:
+        iterable = raw_items.values()
 
     book_map = {}
-    matched_count = 0
+    matched = 0
 
-    for row in raw_items:
+    for row in iterable:
+        if not isinstance(row, dict):
+            continue
+        ru_name = row.get("ru_name", "")
         hash_name = row.get("market_hash_name", "")
+        if not ru_name:
+            continue
+        if "Сувенирный" in ru_name or "Souvenir" in hash_name:
+            continue
+
         try:
-            price_rub = float(row.get("price", 0))
+            cur_price = float(row.get("price") or 0)
+            avg_price = float(row.get("avg_price") or 0)
         except (ValueError, TypeError):
             continue
-        if price_rub <= 0 or not hash_name:
+
+        # Используем сглаженную цену, чтобы единичные выбросы не ломали рынок
+        if avg_price > 0 and cur_price > 0:
+            price_rub = min(cur_price, avg_price * 1.35)
+        else:
+            price_rub = cur_price or avg_price
+
+        if price_rub <= 0:
             continue
 
-        is_stat = "StatTrak™" in hash_name
-        clean = hash_name.replace("StatTrak™ ", "").strip()
+        is_stat = ("StatTrak™" in ru_name) or ("StatTrak™" in hash_name)
+        clean_ru = ru_name.replace("StatTrak™ ", "").strip()
 
-        wear_idx = 5
-        m = re.search(r"\(([^()]+)\)\s*$", clean)
+        wear_idx = 5  # Без износа / Vanilla
+        m = re.search(r"\(([^()]+)\)\s*$", clean_ru)
         if m:
-            wear_str = m.group(1)
-            if wear_str in WEAR_MAP_EN:
-                wear_idx = WEAR_MAP_EN[wear_str]
-                clean = clean[: m.start()].strip()
-            elif wear_str in WEAR_MAP_RU:
-                wear_idx = WEAR_MAP_RU[wear_str]
-                clean = clean[: m.start()].strip()
+            w_str = m.group(1).strip()
+            if w_str in WEAR_MAP_RU:
+                wear_idx = WEAR_MAP_RU[w_str]
+                clean_ru = clean_ru[: m.start()].strip()
+            elif w_str in WEAR_MAP_EN:
+                wear_idx = WEAR_MAP_EN[w_str]
+                clean_ru = clean_ru[: m.start()].strip()
 
-        item_id = lookup.get(normalize_key(clean))
+        item_id = ru_lookup.get(normalize_ru(clean_ru))
         if not item_id:
             continue
 
@@ -156,13 +168,15 @@ def main():
                 "statPrices": [{"rub": 0, "usd": 0, "source": 0} for _ in range(6)],
             }
 
-        target_arr = book_map[item_id]["statPrices"] if is_stat else book_map[item_id]["prices"]
-        target_arr[wear_idx] = {
-            "rub": round(price_rub, 2),
-            "usd": round(price_rub / USD_RUB_RATE, 2),
-            "source": 4,
-        }
-        matched_count += 1
+        target = book_map[item_id]["statPrices"] if is_stat else book_map[item_id]["prices"]
+        prev_rub = target[wear_idx]["rub"]
+        if prev_rub <= 0 or price_rub < prev_rub:
+            target[wear_idx] = {
+                "rub": round(price_rub, 2),
+                "usd": round(price_rub / usd_rub, 2),
+                "source": 4,
+            }
+            matched += 1
 
     msk_now = datetime.now(timezone(timedelta(hours=3)))
     stamp = msk_now.strftime("%Y-%m-%d %H:%M MSK")
@@ -173,10 +187,10 @@ def main():
         "entries": list(book_map.values()),
     }
 
-    print(f"Сопоставлено цен: {matched_count}, уникальных скинов обновлено: {len(book_map)}")
+    print(f"Готово! Сопоставлено цен: {matched}, обновлено скинов: {len(book_map)}")
     st1 = put_firebase("live_prices", price_book)
     st2 = put_firebase("live_prices_meta", {"updated_at": stamp, "count": len(book_map)})
-    print(f"Загружено в Firebase: HTTP {st1} / {st2} ({stamp})")
+    print(f"Записано в Firebase: HTTP {st1} / {st2} ({stamp})")
 
 
 if __name__ == "__main__":
